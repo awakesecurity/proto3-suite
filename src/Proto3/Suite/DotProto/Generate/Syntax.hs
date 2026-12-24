@@ -1069,7 +1069,8 @@ symT = noLocA . HsTyLit synDef . HsStrTy NoSourceText . mkFastString
 nothingN, justN :: HsQName
 
 dotProtoFieldC, primC, optionalC, repeatedC, nestedRepeatedC, namedC, mapC,
-  fieldNumberC, singleC, dotsC, pathC, qualifiedC, anonymousC, dotProtoOptionC,
+  fieldNumberC, pathC, dotProtoIdentifierC,
+  protoNameC, protoPathC, dotProtoOptionC,
   identifierC, stringLitC, intLitC, floatLitC, boolLitC, trueC, falseC, nothingC,
   justC, forceEmitC, encodeMessageFieldE, fromStringE, decodeMessageFieldE,
   pureE, returnE, mappendE, memptyE, msumE, atE, oneofE, fmapE :: HsExp
@@ -1084,11 +1085,10 @@ nestedRepeatedC      = var_ (protobufASTName dataName "NestedRepeated")
 namedC               = var_ (protobufASTName tcName "Named")
 mapC                 = var_ (protobufASTName dataName  "Map")
 fieldNumberC         = var_ (protobufName dataName "FieldNumber")
-singleC              = var_ (protobufASTName dataName "Single")
 pathC                = var_ (protobufASTName dataName "Path")
-dotsC                = var_ (protobufASTName dataName "Dots")
-qualifiedC           = var_ (protobufASTName dataName "Qualified")
-anonymousC           = var_ (protobufASTName dataName "Anonymous")
+dotProtoIdentifierC  = var_ (protobufASTName dataName "DotProtoIdentifier")
+protoNameC           = var_ (protobufASTName dataName "ProtoName")
+protoPathC           = var_ (protobufASTName dataName "ProtoPath")
 dotProtoOptionC      = var_ (protobufASTName tcName "DotProtoOption")
 identifierC          = var_ (protobufASTName dataName "Identifier")
 stringLitC           = var_ (protobufASTName dataName "StringLit")

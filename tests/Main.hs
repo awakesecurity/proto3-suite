@@ -32,7 +32,8 @@ import qualified Data.Text.Short
 import           Data.Typeable               (Typeable, showsTypeRep, typeRep)
 import           Data.Word                   (Word8, Word16, Word32, Word64)
 import qualified Data.Vector                 as V
-import           GHC.Exts                    (fromList, Proxy#)
+import           GHC.Exts                    (fromList, Proxy#, proxy#)
+import           GHC.Generics                (Generic)
 import           GHC.TypeLits                (Nat, SomeNat(..), Symbol, TypeError, someNatVal)
 import           Proto3.Suite
 import qualified Proto3.Suite.Form           as Form
@@ -834,6 +835,8 @@ dotProtoUnitTests = testGroup ".proto parsing tests"
   , dotProtoRoundtripSimpleMessage
   , dotProtoRoundtripExtend
   , qcDotProtoRoundtrip
+  , dotProtoGenericPositional
+  , dotProtoRoundtripGenericPositional
   ]
 
 trivialDotProto :: DotProto
@@ -859,27 +862,29 @@ dotProtoParseEmptyStatement =
     dotProtoAST :: DotProto
     dotProtoAST =
       DotProto [] []
-        (DotProtoPackageSpec (Single "TestProtoEmptyField"))
-        [ DotProtoEnum
+        (DotProtoPackageSpec (ident "TestProtoEmptyField"))
+        [ DotProtoDefinitionEnum $ Syntax
             ""
-            (Single "EnumWithEmptyField")
-            [ DotProtoEnumField (Single "enum_foo") 0 []
-            , DotProtoEnumField (Single "enum_bar") 1 []
+            (ident "EnumWithEmptyField")
+            []
+            [ DotProtoEnumField (DotProtoEnumMember (ident "enum_foo") 0 [])
+            , DotProtoEnumField (DotProtoEnumMember (ident "enum_bar") 1 [])
             ]
-        , DotProtoMessage
+        , DotProtoDefinitionMessage $ Syntax
             ""
-            (Single "MessageWithEmptyField")
+            (ident "MessageWithEmptyField")
+            []
             [ DotProtoMessageField (DotProtoField
                 { dotProtoFieldNumber = 1
                 , dotProtoFieldType = Prim UInt32
-                , dotProtoFieldName = Single "foo"
+                , dotProtoFieldName = ident "foo"
                 , dotProtoFieldOptions = []
                 , dotProtoFieldComment = ""
                 })
             , DotProtoMessageField (DotProtoField
                 { dotProtoFieldNumber = 2
                 , dotProtoFieldType = Prim UInt32
-                , dotProtoFieldName = Single "bar"
+                , dotProtoFieldName = ident "bar"
                 , dotProtoFieldOptions = []
                 , dotProtoFieldComment = ""
                 })
@@ -894,9 +899,9 @@ dotProtoRoundtripTrivial = testCase
 
 dotProtoSimpleMessage :: DotProto
 dotProtoSimpleMessage = DotProto [] [] DotProtoNoPackage
-  [ DotProtoMessage "" (Single "MessageTest")
+  [ DotProtoDefinitionMessage $ Syntax "" (ident "MessageTest") []
       [ DotProtoMessageField $
-          DotProtoField (fieldNumber 1) (Prim Int32) (Single "testfield") [] ""
+          DotProtoField (fieldNumber 1) (Prim Int32) (ident "testfield") [] ""
       ]
   ]
   (DotProtoMeta (Path ("test-files" NE.:| ["simple"])))
@@ -938,13 +943,34 @@ dotProtoRoundtripExtend =
         "Round-trip for a message extension"
         (testDotProtoRoundtrip expected)
 
+-- | A message with a positional (non-record) constructor, whose 'Message'
+-- instance is derived generically.
+data Positional = Positional Int32 Double
+  deriving (Generic)
+
+instance Message Positional
+instance Named Positional
+
+dotProtoGenericPositional :: TestTree
+dotProtoGenericPositional = testCase
+  "Generic dotProto names positional fields by field number" $
+  dotProto (proxy# :: Proxy# Positional) @?=
+    [ DotProtoField 1 (Prim Int32) (ident "field1") [] ""
+    , DotProtoField 2 (Prim Double) (ident "field2") [] ""
+    ]
+
+dotProtoRoundtripGenericPositional :: TestTree
+dotProtoRoundtripGenericPositional = testCase
+  "Round-trip for a generically derived positional message" $
+  testDotProtoRoundtrip (dotProtoFor (proxy# :: Proxy# Positional))
+
 --------------------------------------------------------------------------------
 -- Helpers
 
 dotProtoFor :: (Named a, Message a) => Proxy# a -> DotProto
 dotProtoFor proxy = DotProto [] [] DotProtoNoPackage
-  [ DotProtoMessage
-      "" (Single (nameOf proxy)) (DotProtoMessageField <$> dotProto proxy)
+  [ DotProtoDefinitionMessage $ Syntax
+      "" (ident (nameOf proxy)) [] (DotProtoMessageField <$> dotProto proxy)
   ]
   (DotProtoMeta (Path $ "mypath" NE.:| []))
 

@@ -15,7 +15,6 @@ module Main where
 import Control.Monad.Except (runExceptT)
 
 import Data.List (sort, sortOn)
-import Data.List.NonEmpty qualified as NE
 import Data.Semigroup (Min(..))
 
 import GHC.Generics (Generic)
@@ -34,6 +33,7 @@ import Prelude hiding (FilePath)
 import Proto3.Suite.DotProto.AST 
   ( DotProto (..)
   , DotProtoDefinition (..)
+  , DotProtoEnumMember (..)
   , DotProtoEnumPart (..)
   , DotProtoEnumValue 
   , DotProtoField (..)
@@ -42,12 +42,11 @@ import Proto3.Suite.DotProto.AST
   , DotProtoMessagePart (..)
   , DotProtoOption (..)
   , DotProtoPackageSpec (..)
-  , DotProtoServicePart (..)
   , DotProtoReservedField (..)
   , DotProtoType (..)
   , DotProtoValue (..)
-  , Path (..)
   , RPCMethod (..)
+  , Syntax (..)
   )
 import Proto3.Suite.DotProto.Generate (readDotProtoWithContext)
 import Proto3.Suite.DotProto.Internal (normalizeIntervals)
@@ -75,8 +74,7 @@ main = do
     Right (dp, _) -> putStr (toProtoFile defRenderingOptions (canonicalize dp))
 
 data PartRank
-    = PartRankOption DotProtoOption
-    | PartRankDefinition (Int, DotProtoIdentifier)
+    = PartRankDefinition (Int, DotProtoIdentifier)
     | PartRankReserved
     | PartRankField (Maybe FieldNumber) deriving (Eq, Ord)
 
@@ -125,18 +123,24 @@ instance Canonicalize [DotProtoDefinition] where canonicalize = canonicalSort
 
 instance CanonicalRank DotProtoDefinition (Int, DotProtoIdentifier) where
   canonicalRank = \case
-    DotProtoEnum    _ name _ -> (1, name)
-    DotProtoMessage _ name _ -> (2, name)
-    DotProtoService _ name _ -> (3, name)
+    DotProtoDefinitionEnum    d -> (1, definitionName d)
+    DotProtoDefinitionMessage d -> (2, definitionName d)
+    DotProtoDefinitionService d -> (3, definitionName d)
 
 instance Canonicalize DotProtoDefinition where
   canonicalize = \case
-    DotProtoMessage _ name parts ->
-      DotProtoMessage "" (canonicalize name) (canonicalize parts)
-    DotProtoEnum    _ name parts ->
-      DotProtoEnum    "" (canonicalize name) (canonicalize parts)
-    DotProtoService _ name parts ->
-      DotProtoService "" (canonicalize name) (canonicalize parts)
+    DotProtoDefinitionMessage d -> DotProtoDefinitionMessage (canonicalize d)
+    DotProtoDefinitionEnum    d -> DotProtoDefinitionEnum    (canonicalize d)
+    DotProtoDefinitionService d -> DotProtoDefinitionService (canonicalize d)
+
+instance Canonicalize a => Canonicalize (Syntax a) where
+  canonicalize Syntax{..} = Syntax
+    { definitionComment = ""  -- In future we might add a command-line
+                              -- option to preserve comments.
+    , definitionName    = canonicalize definitionName
+    , definitionOptions = canonicalize definitionOptions
+    , definitionBody    = canonicalize definitionBody
+    }
 
 instance Canonicalize [DotProtoMessagePart] where
   canonicalize parts = canonicalSort (resNumbers ++ resNames ++ other)
@@ -158,26 +162,23 @@ instance Canonicalize [DotProtoMessagePart] where
 
 instance CanonicalRank DotProtoMessagePart PartRank where
   canonicalRank = \case
-    DotProtoMessageOption x -> PartRankOption x
     DotProtoMessageDefinition d -> PartRankDefinition (canonicalRank d)
     DotProtoMessageReserved _fs -> PartRankReserved
       -- We don't use '_fs' here because 'Canonicalize [DotProtoMessagePart]'
       -- collapses all of the 'DotProtoMessageReserved's into just one.
     DotProtoMessageField f -> PartRankField (canonicalRank f)
-    DotProtoMessageOneOf _ fs -> PartRankField (canonicalRank fs)
+    DotProtoMessageOneOf oneof -> PartRankField (canonicalRank (definitionBody oneof))
 
 instance Canonicalize DotProtoMessagePart where
   canonicalize = \case
     DotProtoMessageField f ->
       DotProtoMessageField (canonicalize f)
-    DotProtoMessageOneOf n fs ->
-      DotProtoMessageOneOf (canonicalize n) (canonicalize fs)
+    DotProtoMessageOneOf oneof ->
+      DotProtoMessageOneOf (canonicalize oneof)
     DotProtoMessageDefinition d ->
       DotProtoMessageDefinition (canonicalize d)
     DotProtoMessageReserved fs ->
       DotProtoMessageReserved (canonicalize fs)
-    DotProtoMessageOption option ->
-      DotProtoMessageOption (canonicalize option)
 
 instance CanonicalRank [DotProtoField] (Maybe FieldNumber) where
   canonicalRank =
@@ -223,37 +224,23 @@ instance Canonicalize [DotProtoReservedField] where
 instance Canonicalize [DotProtoEnumPart] where
   canonicalize = canonicalSort
 
-instance CanonicalRank DotProtoEnumPart
-                       (Either (Maybe DotProtoOption) DotProtoEnumValue) where
+instance CanonicalRank DotProtoEnumPart (Maybe DotProtoEnumValue) where
   canonicalRank = \case
-    DotProtoEnumField _ value _ -> Right value
-    DotProtoEnumOption option -> Left (Just option)
-    DotProtoEnumReserved _ -> Left Nothing
+    DotProtoEnumField member -> Just (enumMemberValue member)
+    DotProtoEnumReserved _ -> Nothing
 
 instance Canonicalize DotProtoEnumPart where
   canonicalize = \case
-    DotProtoEnumField name value opts ->
-      DotProtoEnumField (canonicalize name) value (map canonicalize opts)
-    DotProtoEnumOption option ->
-      DotProtoEnumOption (canonicalize option)
+    DotProtoEnumField (DotProtoEnumMember name value opts) ->
+      DotProtoEnumField (DotProtoEnumMember (canonicalize name) value (map canonicalize opts))
     DotProtoEnumReserved reservedFields ->
       DotProtoEnumReserved (canonicalize reservedFields)
 
-instance Canonicalize [DotProtoServicePart] where
+instance Canonicalize [RPCMethod] where
   canonicalize = canonicalSort
 
-instance CanonicalRank DotProtoServicePart
-                       (Either (Maybe DotProtoOption) DotProtoIdentifier) where
-  canonicalRank = \case
-    DotProtoServiceRPCMethod method -> Right (rpcMethodName method)
-    DotProtoServiceOption option -> Left (Just option)
-
-instance Canonicalize DotProtoServicePart where
-  canonicalize = \case
-    DotProtoServiceRPCMethod guts ->
-      DotProtoServiceRPCMethod (canonicalize guts)
-    DotProtoServiceOption option ->
-      DotProtoServiceOption (canonicalize option)
+instance CanonicalRank RPCMethod DotProtoIdentifier where
+  canonicalRank = rpcMethodName
 
 instance Canonicalize RPCMethod where
   canonicalize (RPCMethod name reqN reqS rspN rspS options) =
@@ -271,9 +258,4 @@ instance Canonicalize DotProtoValue where
     BoolLit b -> BoolLit b
 
 instance Canonicalize DotProtoIdentifier where
-  canonicalize = \case
-    Single part -> Single part
-    Dots (Path (part NE.:| [])) -> Single part
-    Dots path -> Dots path
-    Qualified x y -> Qualified (canonicalize x) (canonicalize y)
-    Anonymous -> Anonymous
+  canonicalize = id

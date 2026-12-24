@@ -37,11 +37,13 @@ import           GHC.Exts                       (Proxy#, proxy#)
 import           GHC.Stack                      (HasCallStack)
 #endif
 import           Google.Protobuf.Timestamp      (Timestamp(..))
+import           Data.List.NonEmpty             (NonEmpty (..))
 import           Prelude                        hiding (FilePath)
 import           Proto3.Suite.Class             (Message(..), def)
 import           Proto3.Suite.DotProto          (fieldLikeName, prefixedEnumFieldName, typeLikeName)
 import           Proto3.Suite.DotProto.AST      (DotProtoField(..), DotProtoIdentifier(..),
-                                                 DotProtoType(..), DotProtoPrimType(..))
+                                                 DotProtoType(..), DotProtoPrimType(..),
+                                                 ProtoName(..))
 import           Proto3.Suite.DotProto.Generate
 import           Proto3.Suite.Haskell.Parser    (Logger, renderSDoc)
 import qualified GHC.Utils.Outputable           as GHC
@@ -388,54 +390,58 @@ compileHaskellDecoder = do
 #endif
   Turtle.shell decodeCmd empty >>= (@?= ExitSuccess)
 
+-- | A single unqualified identifier.
+ident :: String -> DotProtoIdentifier
+ident name = DotProtoIdentifier (ProtoName name :| [])
+
 dotProtoTests :: TestTree
 dotProtoTests = testGroup "dotProto method tests"
   [ dotProtoTest @TestProto.Trivial
-      [ DotProtoField 1 (Prim Int32) (Single "trivialField") [] ""
+      [ DotProtoField 1 (Prim Int32) (ident "trivialField") [] ""
       ]
   , dotProtoTest @TestProto.MultipleFields
-      [ DotProtoField 1 (Prim Double) (Single "multiFieldDouble") [] ""
-      , DotProtoField 2 (Prim Float) (Single "multiFieldFloat") [] ""
-      , DotProtoField 3 (Prim Int32) (Single "multiFieldInt32") [] ""
-      , DotProtoField 4 (Prim Int64) (Single "multiFieldInt64") [] ""
-      , DotProtoField 5 (Prim String) (Single "multiFieldString") [] ""
-      , DotProtoField 6 (Prim Bool) (Single "multiFieldBool") [] ""
+      [ DotProtoField 1 (Prim Double) (ident "multiFieldDouble") [] ""
+      , DotProtoField 2 (Prim Float) (ident "multiFieldFloat") [] ""
+      , DotProtoField 3 (Prim Int32) (ident "multiFieldInt32") [] ""
+      , DotProtoField 4 (Prim Int64) (ident "multiFieldInt64") [] ""
+      , DotProtoField 5 (Prim String) (ident "multiFieldString") [] ""
+      , DotProtoField 6 (Prim Bool) (ident "multiFieldBool") [] ""
       ]
   , dotProtoTest @TestProto.SignedInts
-      [ DotProtoField 1 (Prim SInt32) (Single "signed32") [] ""
-      , DotProtoField 2 (Prim SInt64) (Single "signed64") [] ""
+      [ DotProtoField 1 (Prim SInt32) (ident "signed32") [] ""
+      , DotProtoField 2 (Prim SInt64) (ident "signed64") [] ""
       ]
   , dotProtoTest @TestProto.MapTest
-      [ DotProtoField 1 (Map String SInt32) (Single "prim") [] ""
-      , DotProtoField 2 (Map Int32 (Named (Single "WrappedTrivial"))) (Single "trivial") [] ""
-      , DotProtoField 3 (Map SInt32 SInt32) (Single "signed") [] ""
+      [ DotProtoField 1 (Map String SInt32) (ident "prim") [] ""
+      , DotProtoField 2 (Map Int32 (Named (ident "WrappedTrivial"))) (ident "trivial") [] ""
+      , DotProtoField 3 (Map SInt32 SInt32) (ident "signed") [] ""
           -- Current parser discards comments.
       ]
   , dotProtoTest @TestProto.WithNestingRepeatedInts
-      [ DotProtoField 1 (Repeated (Named (Single "NestedInts"))) (Single "nestedInts") [] ""
+      [ DotProtoField 1 (Repeated (Named (ident "NestedInts"))) (ident "nestedInts") [] ""
       ]
   , dotProtoTest @TestProto.WithRepeatedSigned
-      [ DotProtoField 1 (Repeated SInt32) (Single "r32") [] ""
-      , DotProtoField 2 (Repeated SInt64) (Single "r64") [] ""
+      [ DotProtoField 1 (Repeated SInt32) (ident "r32") [] ""
+      , DotProtoField 2 (Repeated SInt64) (ident "r64") [] ""
       ]
   , dotProtoTest @TestProtoOptional.WithOptional
-      [ DotProtoField 10 (Optional Double) (Single "optionalDouble") [] ""
-      , DotProtoField 20 (Optional Float) (Single "optionalFloat") [] ""
-      , DotProtoField 30 (Optional Int32) (Single "optionalInt32") [] ""
-      , DotProtoField 40 (Optional Int64) (Single "optionalInt64") [] ""
-      , DotProtoField 50 (Optional UInt32) (Single "optionalUint32") [] ""
-      , DotProtoField 60 (Optional UInt64) (Single "optionalUint64") [] ""
-      , DotProtoField 70 (Optional SInt32) (Single "optionalSint32") [] ""
-      , DotProtoField 80 (Optional SInt64) (Single "optionalSint64") [] ""
-      , DotProtoField 90 (Optional Fixed32) (Single "optionalFixed32") [] ""
-      , DotProtoField 100 (Optional Fixed64) (Single "optionalFixed64") [] ""
-      , DotProtoField 110 (Optional SFixed32) (Single "optionalSfixed32") [] ""
-      , DotProtoField 120 (Optional SFixed64) (Single "optionalSfixed64") [] ""
-      , DotProtoField 130 (Optional Bool) (Single "optionalBool") [] ""
-      , DotProtoField 140 (Optional String) (Single "optionalString") [] ""
-      , DotProtoField 150 (Optional Bytes) (Single "optionalBytes") [] ""
-      , DotProtoField 160 (Optional (Named (Single "Enum"))) (Single "optionalEnum") [] ""
-      , DotProtoField 170 (Optional (Named (Single "Submessage"))) (Single "optionalSubmessage") [] ""
+      [ DotProtoField 10 (Optional Double) (ident "optionalDouble") [] ""
+      , DotProtoField 20 (Optional Float) (ident "optionalFloat") [] ""
+      , DotProtoField 30 (Optional Int32) (ident "optionalInt32") [] ""
+      , DotProtoField 40 (Optional Int64) (ident "optionalInt64") [] ""
+      , DotProtoField 50 (Optional UInt32) (ident "optionalUint32") [] ""
+      , DotProtoField 60 (Optional UInt64) (ident "optionalUint64") [] ""
+      , DotProtoField 70 (Optional SInt32) (ident "optionalSint32") [] ""
+      , DotProtoField 80 (Optional SInt64) (ident "optionalSint64") [] ""
+      , DotProtoField 90 (Optional Fixed32) (ident "optionalFixed32") [] ""
+      , DotProtoField 100 (Optional Fixed64) (ident "optionalFixed64") [] ""
+      , DotProtoField 110 (Optional SFixed32) (ident "optionalSfixed32") [] ""
+      , DotProtoField 120 (Optional SFixed64) (ident "optionalSfixed64") [] ""
+      , DotProtoField 130 (Optional Bool) (ident "optionalBool") [] ""
+      , DotProtoField 140 (Optional String) (ident "optionalString") [] ""
+      , DotProtoField 150 (Optional Bytes) (ident "optionalBytes") [] ""
+      , DotProtoField 160 (Optional (Named (ident "Enum"))) (ident "optionalEnum") [] ""
+      , DotProtoField 170 (Optional (Named (ident "Submessage"))) (ident "optionalSubmessage") [] ""
       ]
   ]
 

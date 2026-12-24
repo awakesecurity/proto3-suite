@@ -111,11 +111,11 @@ import qualified Data.ByteString.Lazy   as BL
 import qualified Data.ByteString.Short  as BS
 import           Data.Coerce            (Coercible, coerce)
 import qualified Data.Foldable          as Foldable
-import           Data.Functor           (($>))
 import           Data.Int               (Int32, Int64)
 import           Data.Kind              (Type)
+import           Data.List.NonEmpty     (NonEmpty (..))
 import qualified Data.Map               as M
-import           Data.Maybe             (fromMaybe, isNothing)
+import           Data.Maybe             (isNothing)
 import           Data.Proxy             (Proxy (..))
 import           Data.String            (IsString (..))
 import qualified Data.Text              as T
@@ -368,9 +368,11 @@ class ProtoEnum a => Finite a where
 
 -- | Generate metadata for an enum type.
 enum :: (Finite e, Named e) => Proxy# e -> DotProtoDefinition
-enum pr = DotProtoEnum "" (Single $ nameOf pr) (map enumField $ enumerate pr)
+enum pr = DotProtoDefinitionEnum $
+  Syntax "" (DotProtoIdentifier (ProtoName (nameOf pr) :| [])) [] (map enumField $ enumerate pr)
   where
-    enumField (name, value) = DotProtoEnumField (Single name) value []
+    enumField (name, value) =
+      DotProtoEnumField (DotProtoEnumMember (DotProtoIdentifier (ProtoName name :| [])) value [])
 
 class GenericFinite (f :: Type -> Type) where
   genericEnumerate :: IsString string => [(string, f p)]
@@ -406,7 +408,7 @@ class Primitive a where
   primType :: Proxy# a -> DotProtoPrimType
 
   default primType :: Named a => Proxy# a -> DotProtoPrimType
-  primType pr = Named (Single (nameOf pr))
+  primType pr = Named (DotProtoIdentifier (ProtoName (nameOf pr) :| []))
 
 -- | Serialize a message as a lazy 'BL.ByteString'.
 toLazyByteString :: Message a => a -> BL.ByteString
@@ -563,7 +565,7 @@ instance forall e. (Named e, ProtoEnum e) => Primitive (Enumerated e) where
     @(Parser RawPrimitive (Either Int32 e))
     @(Parser RawPrimitive (Enumerated e))
     Decode.enum
-  primType _ = Named (Single (nameOf (proxy# :: Proxy# e)))
+  primType _ = Named (DotProtoIdentifier (ProtoName (nameOf (proxy# :: Proxy# e)) :| []))
 
 instance Primitive a => Primitive (ForceEmit a) where
   encodePrimitive !num = encodePrimitive num . forceEmit
@@ -590,23 +592,27 @@ class MessageField a where
   default decodeMessageField :: (HasDefault a, Primitive a) => Parser RawField a
   decodeMessageField = one decodePrimitive def
 
-  -- | Get the type which represents this type inside another message.
-  protoType :: Proxy# a -> DotProtoField
-  default protoType :: Primitive a => Proxy# a -> DotProtoField
+  -- | Get the field which represents this type inside another message,
+  -- given the field number and field name to use for it.
+  protoType :: Proxy# a -> FieldNumber -> DotProtoIdentifier -> DotProtoField
+  default protoType :: Primitive a => Proxy# a -> FieldNumber -> DotProtoIdentifier -> DotProtoField
   protoType p = messageField (Prim $ primType p) Nothing
 
-messageField :: DotProtoType -> Maybe Packing -> DotProtoField
-messageField ty packing = DotProtoField
-    { dotProtoFieldNumber = fieldNumber 1
+-- | @'messageField' ty packing num name@ describes a message field of type @ty@
+-- with field number @num@ and name @name@, recording the given packing (if any)
+-- as a @packed@ option.
+messageField :: DotProtoType -> Maybe Packing -> FieldNumber -> DotProtoIdentifier -> DotProtoField
+messageField ty packing num name = DotProtoField
+    { dotProtoFieldNumber = num
     , dotProtoFieldType = ty
-    , dotProtoFieldName = Anonymous
+    , dotProtoFieldName = name
     , dotProtoFieldOptions = packingOption
     , dotProtoFieldComment = ""
     }
   where
     packingOption = maybe [] (toDotProtoOption . isPacked) packing
 
-    toDotProtoOption b = [DotProtoOption (Single "packed") (BoolLit b)]
+    toDotProtoOption b = [DotProtoOption (DotProtoIdentifier (ProtoName "packed" :| [])) (BoolLit b)]
 
     isPacked PackedField   = True
     isPacked UnpackedField = False
@@ -668,7 +674,7 @@ instance {-# OVERLAPS #-} (Ord k, Primitive k, Named v, Message v, MessageField 
   -- > keys the last key seen is used.
   decodeMessageField = M.fromList . Foldable.toList
                        <$> repeated (Decode.embedded' (decodeMessage (fieldNumber 1)))
-  protoType _ = messageField (Map (primType (proxy# :: Proxy# k)) (Named . Single $ nameOf (proxy# :: Proxy# v))) Nothing
+  protoType _ = messageField (Map (primType (proxy# :: Proxy# k)) (Named (DotProtoIdentifier (ProtoName (nameOf (proxy# :: Proxy# v)) :| [])))) Nothing
 
 instance (HasDefault a, Primitive a) => MessageField (ForceEmit a) where
   encodeMessageField !num = encodePrimitive num
@@ -689,7 +695,7 @@ instance (Named a, Message a) => MessageField (Nested a) where
   {-# INLINE encodeMessageField #-}
   decodeMessageField = coerce @(Parser RawField (Maybe a)) @(Parser RawField (Nested a))
                        (Decode.embedded (decodeMessage (fieldNumber 1)))
-  protoType _ = messageField (Prim . Named . Single $ nameOf (proxy# :: Proxy# a)) Nothing
+  protoType _ = messageField (Prim (Named (DotProtoIdentifier (ProtoName (nameOf (proxy# :: Proxy# a)) :| [])))) Nothing
 
 instance Primitive a => MessageField (UnpackedVec a) where
   encodeMessageField !fn = go op
@@ -715,7 +721,7 @@ instance forall a. (Named a, Message a) => MessageField (NestedVec a) where
     where
       oneMsg :: Parser RawMessage a
       oneMsg = decodeMessage (fieldNumber 1)
-  protoType _ = messageField (NestedRepeated . Named . Single $ nameOf (proxy# :: Proxy# a)) Nothing
+  protoType _ = messageField (NestedRepeated (Named (DotProtoIdentifier (ProtoName (nameOf (proxy# :: Proxy# a)) :| [])))) Nothing
 
 instance (Named e, ProtoEnum e) => MessageField (PackedVec (Enumerated e)) where
   encodeMessageField !fn =
@@ -723,7 +729,7 @@ instance (Named e, ProtoEnum e) => MessageField (PackedVec (Enumerated e)) where
     . packedvec
   {-# INLINE encodeMessageField #-}  -- Let 'Encode.packedVarintsV' figure out how much to inline.
   decodeMessageField = decodePacked (map (codeToEnumerated . fromIntegral) <$> Decode.packedVarints @Word64)
-  protoType _ = messageField (Repeated . Named . Single $ nameOf (proxy# :: Proxy# e)) (Just PackedField)
+  protoType _ = messageField (Repeated (Named (DotProtoIdentifier (ProtoName (nameOf (proxy# :: Proxy# e)) :| [])))) (Just PackedField)
 
 instance MessageField (PackedVec Bool) where
   encodeMessageField !fn = omittingDefault (Encode.packedBoolsV id fn) . packedvec
@@ -837,10 +843,10 @@ instance (MessageField e, KnownSymbol comments) => MessageField (e // comments) 
                               @(Parser RawField (Commented comments e))
                               decodeMessageField
 
-  protoType p = field { dotProtoFieldComment = symbolVal (lowerProxy2 p) }
+  protoType p num name = field { dotProtoFieldComment = symbolVal (lowerProxy2 p) }
     where
       field :: DotProtoField
-      field = protoType (lowerProxy1 p)
+      field = protoType (lowerProxy1 p) num name
 
       lowerProxy1 :: forall k f (a :: k). Proxy# (f a) -> Proxy# a
       lowerProxy1 _ = proxy#
@@ -877,9 +883,8 @@ class Message a where
                         => FieldNumber -> Parser RawMessage a
   decodeMessage = fmap to . genericDecodeMessage
 
-  default dotProto :: GenericMessage (Rep a)
-                   => Proxy# a -> [DotProtoField]
-  dotProto _ = genericDotProto (proxy# :: Proxy# (Rep a))
+  default dotProto :: GenericMessage (Rep a) => Proxy# a -> [DotProtoField]
+  dotProto _ = genericDotProto (FieldNumber 1) (proxy# :: Proxy# (Rep a))
 
 instance (MessageField k, MessageField v) => Message (k, v)
 
@@ -892,16 +897,18 @@ instance (MessageField a, Primitive a) => Message (Wrapped a) where
     [ DotProtoField
         (FieldNumber 1)
         (Prim (primType (proxy# :: Proxy# a)))
-        (Single "value")
+        (DotProtoIdentifier (ProtoName "value" :| []))
         []
         ""
     ]
 
 -- | Generate metadata for a message type.
 message :: (Message a, Named a) => Proxy# a -> DotProtoDefinition
-message proxy = DotProtoMessage ""
-                                (Single $ nameOf proxy)
-                                (DotProtoMessageField <$> dotProto proxy)
+message proxy = DotProtoDefinitionMessage $
+  Syntax ""
+         (DotProtoIdentifier (ProtoName (nameOf proxy) :| []))
+         []
+         (DotProtoMessageField <$> dotProto proxy)
 
 -- * Wrapped Type Instances
 
@@ -923,7 +930,7 @@ dotProtoWrapper proxy =
   [ DotProtoField
       (FieldNumber 1)
       (Prim (primType proxy))
-      (Single "value")
+      (DotProtoIdentifier (ProtoName "value" :| []))
       []
       ""
   ]
@@ -1001,18 +1008,24 @@ instance Message BS.ShortByteString where
 
 -- * Generic Instances
 
+-- | Generic implementation of 'Message' for single-constructor types.
+--
+-- Fields are numbered consecutively, starting from the 'FieldNumber' passed to
+-- each method. A field takes its record selector as its name; a field of a
+-- positional (non-record) constructor is named @field\<N\>@, where @N@ is its
+-- field number.
 class GenericMessage (f :: Type -> Type) where
   type GenericFieldCount f :: Nat
 
   genericEncodeMessage :: FieldNumber -> f a -> Encode.MessageBuilder
   genericDecodeMessage :: FieldNumber -> Parser RawMessage (f a)
-  genericDotProto      :: Proxy# f -> [DotProtoField]
+  genericDotProto      :: FieldNumber -> Proxy# f -> [DotProtoField]
 
 instance GenericMessage U1 where
   type GenericFieldCount U1 = 0
   genericEncodeMessage _ = mempty
   genericDecodeMessage _ = pure U1
-  genericDotProto _      = mempty
+  genericDotProto _ _    = mempty
 
 instance (KnownNat (GenericFieldCount f), GenericMessage f, GenericMessage g)
            => GenericMessage (f :*: g)
@@ -1031,52 +1044,35 @@ instance (KnownNat (GenericFieldCount f), GenericMessage f, GenericMessage g)
         num2 = FieldNumber $ getFieldNumber num + offset
         offset = fromIntegral $ natVal (Proxy @(GenericFieldCount f))
 
-    genericDotProto _ =
-        genericDotProto (proxy# :: Proxy# f) <>
-        adjust (genericDotProto (proxy# :: Proxy# g))
+    genericDotProto num _ =
+        genericDotProto num (proxy# :: Proxy# f) <>
+        genericDotProto num2 (proxy# :: Proxy# g)
       where
+        num2 = FieldNumber $ getFieldNumber num + offset
         offset = fromIntegral $ natVal (Proxy @(GenericFieldCount f))
 
-        adjust = map adjustPart
-
-        adjustPart part = part
-          { dotProtoFieldNumber = FieldNumber . (offset +)
-                                  . getFieldNumber . dotProtoFieldNumber
-                                  $ part
-          }
-
-instance MessageField c => GenericMessage (K1 i c) where
-  type GenericFieldCount (K1 i c) = 1
-  genericEncodeMessage num (K1 x) = encodeMessageField num x
-  genericDecodeMessage num        = K1 <$> at decodeMessageField num
-  genericDotProto _               = [protoType (proxy# :: Proxy# c)]
-
-instance (Selector s, GenericMessage f) => GenericMessage (M1 S s f) where
-  type GenericFieldCount (M1 S s f) = GenericFieldCount f
-  genericEncodeMessage num (M1 x)   = genericEncodeMessage num x
-  genericDecodeMessage num          = M1 <$> genericDecodeMessage num
-  genericDotProto _                 = map applyName $ genericDotProto (proxy# :: Proxy# f)
+instance (Selector s, MessageField c) => GenericMessage (M1 S s (K1 i c)) where
+  type GenericFieldCount (M1 S s (K1 i c)) = 1
+  genericEncodeMessage num (M1 (K1 x)) = encodeMessageField num x
+  genericDecodeMessage num             = M1 . K1 <$> at decodeMessageField num
+  genericDotProto num _                = [protoType (proxy# :: Proxy# c) num name]
     where
-      applyName :: DotProtoField -> DotProtoField
-      applyName mp = mp { dotProtoFieldName = fromMaybe Anonymous newName}
-      -- [issue] this probably doesn't match the intended name generating semantics
-
-      newName :: Maybe DotProtoIdentifier
-      newName = guard (not (null name)) $> Single name
-        where
-          name = selName (undefined :: S1 s f ())
+      name :: DotProtoIdentifier
+      name = case selName (undefined :: S1 s (K1 i c) ()) of
+        ""  -> DotProtoIdentifier (ProtoName ("field" ++ show (getFieldNumber num)) :| [])
+        sel -> DotProtoIdentifier (ProtoName sel :| [])
 
 instance GenericMessage f => GenericMessage (M1 C t f) where
   type GenericFieldCount (M1 C t f) = GenericFieldCount f
   genericEncodeMessage num (M1 x)   = genericEncodeMessage num x
   genericDecodeMessage num          = M1 <$> genericDecodeMessage num
-  genericDotProto _                 = genericDotProto (proxy# :: Proxy# f)
+  genericDotProto num _             = genericDotProto num (proxy# :: Proxy# f)
 
 instance GenericMessage f => GenericMessage (M1 D t f) where
   type GenericFieldCount (M1 D t f) = GenericFieldCount f
   genericEncodeMessage num (M1 x)   = genericEncodeMessage num x
   genericDecodeMessage num          = M1 <$> genericDecodeMessage num
-  genericDotProto _                 = genericDotProto (proxy# :: Proxy# f)
+  genericDotProto num _             = genericDotProto num (proxy# :: Proxy# f)
 
 class ZigZag a
   where

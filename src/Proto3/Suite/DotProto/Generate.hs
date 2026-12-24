@@ -280,7 +280,7 @@ hsModuleForDotProto
 
        typeContextImports <- ctxtImports importTypeContext
 
-       let icUsesGrpc = has (traverse._DotProtoService) protoDefinitions
+       let icUsesGrpc = has (traverse._DotProtoDefinitionService) protoDefinitions
 
        let importDeclarations = concat
               [ defaultImports icUsesGrpc
@@ -519,9 +519,9 @@ modulePathModName (Path comps) =
   GHC.mkModuleName . intercalate "." <$> traverse typeLikeName (NE.toList comps)
 
 _pkgIdentModName :: MonadError CompileError m => DotProtoIdentifier -> m Module
-_pkgIdentModName (Single s)  = GHC.mkModuleName <$> typeLikeName s
-_pkgIdentModName (Dots path) = modulePathModName path
-_pkgIdentModName x           = throwError (InvalidPackageName x)
+_pkgIdentModName x = case plainPath x of
+  Just names -> modulePathModName (Path names)
+  Nothing    -> throwError (InvalidPackageName x)
 
 
 -- ** Dhall
@@ -701,7 +701,7 @@ dpptToHsTypeWrapped ctxt | StringType _ stringType <- ?stringType = \case
     pure $ primType_ "Float"
   Double ->
     pure $ primType_ "Double"
-  Named (Dots (Path ("google" :| ["protobuf", x])))
+  Named (DotProtoIdentifier (ProtoName "google" :| [ProtoName "protobuf", ProtoName x]))
     | x == "Int32Value" ->
         pure $ protobufWrappedType_ $ primType_ "Int32"
     | x == "Int64Value" ->
@@ -807,7 +807,7 @@ dpptToHsType ctxt | StringType _ stringType <- ?stringType = \case
   Bool     -> pure $ primType_ "Bool"
   Float    -> pure $ primType_ "Float"
   Double   -> pure $ primType_ "Double"
-  Named (Dots (Path ("google" :| ["protobuf", x])))
+  Named (DotProtoIdentifier (ProtoName "google" :| [ProtoName "protobuf", ProtoName x]))
     | x == "Int32Value" -> pure $ primType_ "Int32"
     | x == "Int64Value" -> pure $ primType_ "Int64"
     | x == "UInt32Value" -> pure $ primType_ "Word32"
@@ -908,7 +908,7 @@ dpptToFormType ctxt = \case
       pure formFloatT
     Double ->
       pure formDoubleT
-    Named (Dots (Path ("google" :| ["protobuf", x])))
+    Named (DotProtoIdentifier (ProtoName "google" :| [ProtoName "protobuf", ProtoName x]))
       | x == "Int32Value" ->
           wrapper formInt32T
       | x == "Int64Value" ->
@@ -954,14 +954,14 @@ dotProtoDefinitionD ::
   DotProtoDefinition ->
   m [HsDecl]
 dotProtoDefinitionD pkgSpec ctxt = \case
-  DotProtoMessage _ messageName messageParts ->
-    dotProtoMessageD ctxt Anonymous messageName messageParts
+  DotProtoDefinitionMessage Syntax{definitionName, definitionBody} ->
+    dotProtoMessageD ctxt Nothing definitionName definitionBody
 
-  DotProtoEnum _ enumName enumParts ->
-    dotProtoEnumD Anonymous enumName enumParts
+  DotProtoDefinitionEnum Syntax{definitionName, definitionBody} ->
+    dotProtoEnumD Nothing definitionName definitionBody
 
-  DotProtoService _ serviceName serviceParts ->
-    dotProtoServiceD pkgSpec ctxt serviceName serviceParts
+  DotProtoDefinitionService Syntax{definitionName, definitionBody} ->
+    dotProtoServiceD pkgSpec ctxt definitionName definitionBody
 
 -- | Generate 'Named' instance for a type in this package
 namedInstD :: String -> HsDecl
@@ -989,7 +989,7 @@ dotProtoMessageD ::
   , (?typeLevelFormat :: Bool)
   ) =>
   TypeContext ->
-  DotProtoIdentifier ->
+  Maybe DotProtoIdentifier ->
   DotProtoIdentifier ->
   [DotProtoMessagePart] ->
   m [HsDecl]
@@ -1005,7 +1005,7 @@ dotProtoMessageD ctxt parentIdent messageIdent messageParts = do
 #ifdef SWAGGER
     let getName = \case
           DotProtoMessageField fld -> (: []) <$> getFieldNameForSchemaInstanceDeclaration fld
-          DotProtoMessageOneOf ident _ -> (: []) . (Nothing, ) <$> dpIdentUnqualName ident
+          DotProtoMessageOneOf Syntax{definitionName} -> (: []) . (Nothing, ) <$> dpIdentUnqualName definitionName
           _ -> pure []
 #endif
 
@@ -1049,7 +1049,7 @@ dotProtoMessageD ctxt parentIdent messageIdent messageParts = do
                    messageParts
 
       , foldMapOfM (traverse . _DotProtoMessageOneOf)
-                   (uncurry $ nestedOneOfDecls messageName)
+                   (\Syntax{definitionName, definitionBody} -> nestedOneOfDecls messageName definitionName definitionBody)
                    messageParts
       ]
 
@@ -1064,7 +1064,7 @@ dotProtoMessageD ctxt parentIdent messageIdent messageParts = do
       fullTy <- dptToHsType WithinMessage ctxt' dotProtoFieldType
       pure [ ([unqual_ varName fullName], unbangedTy_ fullTy) ]
 
-    messagePartFieldD messageName (DotProtoMessageOneOf fieldName _) = do
+    messagePartFieldD messageName (DotProtoMessageOneOf Syntax{definitionName = fieldName}) = do
       fullName <- prefixedFieldName messageName =<< dpIdentUnqualName fieldName
       qualTyName <- prefixedConName messageName =<< dpIdentUnqualName fieldName
       let fullTy = tyConApp (haskellName tcName "Maybe") . type_ $ qualTyName
@@ -1073,12 +1073,12 @@ dotProtoMessageD ctxt parentIdent messageIdent messageParts = do
     messagePartFieldD _ _ = pure []
 
     nestedDecls :: DotProtoDefinition -> m [HsDecl]
-    nestedDecls (DotProtoMessage _ subMsgName subMessageDef) = do
-      parentIdent' <- concatDotProtoIdentifier parentIdent messageIdent
+    nestedDecls (DotProtoDefinitionMessage Syntax{definitionName = subMsgName, definitionBody = subMessageDef}) = do
+      parentIdent' <- Just <$> appendParent parentIdent messageIdent
       dotProtoMessageD ctxt' parentIdent' subMsgName subMessageDef
 
-    nestedDecls (DotProtoEnum _ subEnumName subEnumDef) = do
-      parentIdent' <- concatDotProtoIdentifier parentIdent messageIdent
+    nestedDecls (DotProtoDefinitionEnum Syntax{definitionName = subEnumName, definitionBody = subEnumDef}) = do
+      parentIdent' <- Just <$> appendParent parentIdent messageIdent
       dotProtoEnumD parentIdent' subEnumName subEnumDef
 
     nestedDecls _ = pure []
@@ -1133,9 +1133,9 @@ typeLevelInstsD ::
   , (?stringType :: StringType)
   ) =>
   TypeContext ->
-  DotProtoIdentifier->
+  Maybe DotProtoIdentifier ->
   DotProtoIdentifier ->
-  [DotProtoMessagePart]->
+  [DotProtoMessagePart] ->
   m [HsDecl]
 typeLevelInstsD ctxt parentIdent msgIdent messageParts = do
     msgName <- qualifiedMessageName parentIdent msgIdent
@@ -1252,7 +1252,7 @@ messageInstD ::
   , (?stringType :: StringType)
   ) =>
   TypeContext ->
-  DotProtoIdentifier ->
+  Maybe DotProtoIdentifier ->
   DotProtoIdentifier ->
   [DotProtoMessagePart] ->
   m HsDecl
@@ -1401,7 +1401,7 @@ toJSONPBMessageInstD ::
   , (?stringType :: StringType)
   ) =>
   TypeContext ->
-  DotProtoIdentifier ->
+  Maybe DotProtoIdentifier ->
   DotProtoIdentifier ->
   [DotProtoMessagePart] ->
   m HsDecl
@@ -1519,7 +1519,7 @@ fromJSONPBMessageInstD ::
   , (?stringType :: StringType)
   ) =>
   TypeContext ->
-  DotProtoIdentifier ->
+  Maybe DotProtoIdentifier ->
   DotProtoIdentifier ->
   [DotProtoMessagePart] ->
   m HsDecl
@@ -1842,7 +1842,7 @@ toSchemaInstanceDeclaration ctxt messageName maybeConstructors fieldNamesEtc = d
 
 dotProtoEnumD
     :: MonadError CompileError m
-    => DotProtoIdentifier
+    => Maybe DotProtoIdentifier
     -> DotProtoIdentifier
     -> [DotProtoEnumPart]
     -> m [HsDecl]
@@ -1850,7 +1850,7 @@ dotProtoEnumD parentIdent enumIdent enumParts = do
   enumName <- qualifiedMessageName parentIdent enumIdent
 
   let enumeratorDecls =
-        [ (i, conIdent) | DotProtoEnumField conIdent i _options <- enumParts ]
+        [ (i, conIdent) | DotProtoEnumField (DotProtoEnumMember conIdent i _options) <- enumParts ]
 
   enumeratorDeclsNE <- case enumeratorDecls of
     [] -> throwError $ EmptyEnumeration enumName
@@ -1978,7 +1978,7 @@ dotProtoServiceD ::
   DotProtoPackageSpec ->
   TypeContext ->
   DotProtoIdentifier ->
-  [DotProtoServicePart] ->
+  [RPCMethod] ->
   m [HsDecl]
 dotProtoServiceD pkgSpec ctxt serviceIdent service = do
      serviceName <- typeLikeName =<< dpIdentUnqualName serviceIdent
@@ -1990,11 +1990,11 @@ dotProtoServiceD pkgSpec ctxt serviceIdent service = do
            pure $ "/" ++ packageName ++ "." ++ serviceName ++ "/"
          DotProtoNoPackage -> pure $ "/" ++ serviceName ++ "/"
 
-     let serviceFieldD (DotProtoServiceRPCMethod RPCMethod{..}) = do
+     let serviceFieldD RPCMethod{..} = do
            fullName <- prefixedMethodName serviceName =<< dpIdentUnqualName rpcMethodName
 
            methodName <- case rpcMethodName of
-                           Single nm -> pure nm
+                           DotProtoIdentifier (ProtoName nm :| []) -> pure nm
                            _ -> invalidMethodNameError rpcMethodName
 
            requestTy  <- dpptToHsType ctxt (Named rpcMethodRequestType)
@@ -2015,8 +2015,6 @@ dotProtoServiceD pkgSpec ctxt serviceIdent service = do
                           (tyApply ioT [tyApply (tvar_ "response") [streamingType, responseTy]])
                   )
                 ]
-
-         serviceFieldD _ = pure []
 
      fieldsD <- foldMapM serviceFieldD service
 
@@ -2187,11 +2185,13 @@ fieldNumberE :: FieldNumber -> HsExp
 fieldNumberE = paren . app fieldNumberC . intE . getFieldNumber
 
 dpIdentE :: DotProtoIdentifier -> HsExp
-dpIdentE (Single n) = apply singleC [ str_ n ]
-dpIdentE (Dots (Path (n NE.:| ns))) =
-  apply dotsC [ apply pathC [ paren (opApp (str_ n) neConsOp (list_ (map str_ ns))) ] ]
-dpIdentE (Qualified a b)  = apply qualifiedC [ dpIdentE a, dpIdentE b ]
-dpIdentE Anonymous        = anonymousC
+dpIdentE (DotProtoIdentifier parts) =
+  apply dotProtoIdentifierC [ nonEmptyE (protoNameE <$> parts) ]
+  where
+    protoNameE (ProtoName n)  = apply protoNameC [ str_ n ]
+    protoNameE (ProtoPath (Path ns)) = apply protoPathC [ apply pathC [ nonEmptyE (str_ <$> ns) ] ]
+
+    nonEmptyE (x NE.:| xs) = paren (opApp x neConsOp (list_ xs))
 
 dpValueE :: DotProtoValue -> HsExp
 dpValueE (Identifier nm) = apply identifierC [ dpIdentE nm ]
