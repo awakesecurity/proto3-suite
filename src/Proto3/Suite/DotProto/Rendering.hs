@@ -17,6 +17,7 @@ module Proto3.Suite.DotProto.Rendering
   , Pretty(..)
   ) where
 
+import           Data.List.NonEmpty               (NonEmpty (..))
 import           Proto3.Suite.DotProto.AST
 import           Proto3.Wire.Types               (FieldNumber (..))
 import           Text.PrettyPrint                (($$), (<+>))
@@ -85,12 +86,16 @@ vbraces header body = header <+> PP.char '{' $$ PP.nest 2 body $$ PP.char '}'
 prettyPrintProtoDefinition :: RenderingOptions -> DotProtoDefinition -> PP.Doc
 prettyPrintProtoDefinition opts = defn where
   defn :: DotProtoDefinition -> PP.Doc
-  defn (DotProtoMessage comment name parts) = renderComment comment $$
-    vbraces (PP.text "message" <+> pPrint name) (PP.vcat $ msgPart name <$> parts)
-  defn (DotProtoEnum    comment name parts) = renderComment comment $$
-    vbraces (PP.text "enum"    <+> pPrint name) (PP.vcat $ enumPart name <$> parts)
-  defn (DotProtoService comment name parts) = renderComment comment $$
-    vbraces (PP.text "service" <+> pPrint name) (PP.vcat $ pPrint <$> parts)
+  defn (DotProtoDefinitionMessage d) = block "message" msgPart d
+  defn (DotProtoDefinitionEnum    d) = block "enum" enumPart d
+  defn (DotProtoDefinitionService d) = block "service" (const pPrint) d
+
+  -- Render a comment, then a keyword and name, then a braced body holding
+  -- the options followed by the other parts.
+  block :: String -> (DotProtoIdentifier -> a -> PP.Doc) -> Syntax [a] -> PP.Doc
+  block keyword part (Syntax comment name options body) = renderComment comment $$
+    vbraces (PP.text keyword <+> pPrint name)
+            (PP.vcat (map topOption options ++ map (part name) body))
 
   msgPart :: DotProtoIdentifier -> DotProtoMessagePart -> PP.Doc
   msgPart msgName (DotProtoMessageField f)           = field msgName f
@@ -99,9 +104,7 @@ prettyPrintProtoDefinition opts = defn where
     =   PP.text "reserved"
     <+> (PP.hcat . PP.punctuate (PP.text ", ") $ pPrint <$> reservations)
     PP.<> PP.text ";"
-  msgPart msgName (DotProtoMessageOneOf name fields)     = vbraces (PP.text "oneof" <+> pPrint name) (PP.vcat $ field msgName <$> fields)
-  msgPart _       (DotProtoMessageOption opt)
-    = PP.text "option" <+> pPrint opt PP.<> PP.text ";"
+  msgPart msgName (DotProtoMessageOneOf oneof)           = block "oneof" (const (field msgName)) oneof
 
   field :: DotProtoIdentifier -> DotProtoField -> PP.Doc
   field msgName (DotProtoField number mtype name options comments)
@@ -114,7 +117,7 @@ prettyPrintProtoDefinition opts = defn where
     $$  PP.nest 2 (renderComment comments)
 
   enumPart :: DotProtoIdentifier -> DotProtoEnumPart -> PP.Doc
-  enumPart msgName (DotProtoEnumField name value options)
+  enumPart msgName (DotProtoEnumField (DotProtoEnumMember name value options))
     = roEnumMemberName opts msgName name
     <+> PP.text "="
     <+> pPrint (fromIntegral value :: Int)
@@ -122,8 +125,6 @@ prettyPrintProtoDefinition opts = defn where
     PP.<> PP.text ";"
   enumPart _       (DotProtoEnumReserved reservedFields)
     = PP.text "reserved" <+> (PP.hcat . PP.punctuate (PP.text ", ") $ pPrint <$> reservedFields)
-  enumPart _       (DotProtoEnumOption opt)
-    = PP.text "option" <+> pPrint opt PP.<> PP.text ";"
 
 pPrintFieldNumber :: FieldNumber -> PP.Doc
 pPrintFieldNumber = PP.text . show . getFieldNumber
@@ -140,4 +141,4 @@ toProtoFileDef = toProtoFile defRenderingOptions
 
 packageFromDefs :: String -> [DotProtoDefinition] -> DotProto
 packageFromDefs package defs =
-  DotProto [] [] (DotProtoPackageSpec $ Single package) defs (DotProtoMeta fakePath)
+  DotProto [] [] (DotProtoPackageSpec (DotProtoIdentifier (ProtoName package :| []))) defs (DotProtoMeta fakePath)

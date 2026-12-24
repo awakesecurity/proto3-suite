@@ -1,3 +1,25 @@
+# 0.11.0
+* [BREAKING CHANGE: `DotProtoIdentifier` is now a newtype over `NonEmpty ProtoName`,
+  defined in `Proto3.Suite.DotProto.AST.Identifier`.]  `Single`, `Dots`,
+  `Qualified` and `Anonymous` are removed; previously generated code must be
+  regenerated.
+* Option names may contain parenthesized names at any position (`a.(b.c).d`),
+  and `(my.ext)` no longer loses its parentheses when parsed.
+* [BREAKING CHANGE: Parent identifiers are now `Maybe DotProtoIdentifier`, and
+  `protoType`, `messageField` and `genericDotProto` take the field number and
+  name.]  Fields without a record selector are named `field<N>`.
+* [BREAKING CHANGE: Messages, enums, services and oneofs are now `Syntax`
+  records (`DotProtoMessage`, `DotProtoEnum`, `DotProtoService`,
+  `DotProtoOneOf`) holding a comment, name, options and body.]  The
+  constructors of `DotProtoDefinition` are renamed to
+  `DotProtoDefinitionMessage`, `DotProtoDefinitionEnum` and
+  `DotProtoDefinitionService`, and enum values are `DotProtoEnumMember`
+  records.
+  * Options are stored in `definitionOptions`: `DotProtoMessageOption`,
+    `DotProtoEnumOption` and `DotProtoServicePart` are removed, and a service
+    body is a list of `RPCMethod`.
+  * Options are rendered before the other items of a message, enum or service.
+
 # 0.10.0
 * [#306](https://github.com/awakesecurity/proto3-suite/pull/306) 0.10.0: Use proto3-wire 1.5.0
   * Support proto3-wire 1.5 instead of proto3-wire 1.4.

@@ -11,23 +11,27 @@ module Proto3.Suite.DotProto.AST
       MessageName(..)
     , FieldName(..)
     , PackageName(..)
-    , DotProtoIdentifier(..)
+    , module Proto3.Suite.DotProto.AST.Identifier
     , DotProtoImport(..)
     , DotProtoImportQualifier(..)
     , DotProtoPackageSpec(..)
     , DotProtoOption(..)
+    , Syntax(..)
     , DotProtoDefinition(..)
+    , DotProtoMessage
+    , DotProtoEnum
+    , DotProtoService
+    , DotProtoOneOf
     , DotProtoMeta(..)
     , DotProto(..)
     , DotProtoValue(..)
     , DotProtoPrimType(..)
     , Packing(..)
-    , Path(..), fakePath
     , DotProtoType(..)
     , DotProtoEnumValue
+    , DotProtoEnumMember(..)
     , DotProtoEnumPart(..)
     , Streaming(..)
-    , DotProtoServicePart(..)
     , RPCMethod(..)
     , DotProtoMessagePart(..)
     , DotProtoField(..)
@@ -44,6 +48,7 @@ import           Data.String               (IsString(..))
 import           GHC.Generics              (Generic)
 import           Numeric.Natural
 import           Prelude                   hiding (FilePath)
+import           Proto3.Suite.DotProto.AST.Identifier
 import           Proto3.Wire.Types         (FieldNumber (..))
 import           Test.QuickCheck
 import           Test.QuickCheck.Instances ()
@@ -77,27 +82,6 @@ newtype PackageName = PackageName
 instance Show PackageName where
   show = show . getPackageName
 
-newtype Path = Path
-  { components :: NE.NonEmpty String }
-  deriving (Data, Eq, Generic, Ord, Show)
-
--- Used for testing
-fakePath :: Path
-fakePath = Path ("fakePath" NE.:| [])
-
-data DotProtoIdentifier
-  = Single String
-  | Dots   Path
-  | Qualified DotProtoIdentifier DotProtoIdentifier
-  | Anonymous -- [recheck] is there a better way to represent unnamed things
-  deriving (Data, Eq, Generic, Ord, Show)
-
-instance Pretty DotProtoIdentifier where
-  pPrint (Single name)                    = PP.text name
-  pPrint (Dots (Path names))              = PP.hcat . PP.punctuate (PP.text ".") $ PP.text <$> NE.toList names
-  pPrint (Qualified qualifier identifier) = PP.parens (pPrint qualifier) <> PP.text "." <> pPrint identifier
-  pPrint Anonymous                        = PP.empty
-
 -- | Top-level import declaration
 data DotProtoImport = DotProtoImport
   { dotProtoImportQualifier :: DotProtoImportQualifier
@@ -129,11 +113,7 @@ instance Pretty DotProtoImportQualifier where
   pPrint DotProtoImportWeak    = PP.text "weak"
 
 instance Arbitrary DotProtoImportQualifier where
-  arbitrary = elements
-    [ DotProtoImportDefault
-    , DotProtoImportWeak
-    , DotProtoImportPublic
-    ]
+  arbitrary = arbitraryBoundedEnum
 
 -- | The namespace declaration
 data DotProtoPackageSpec
@@ -170,27 +150,53 @@ instance Arbitrary DotProtoOption where
       dotProtoOptionValue <- arbitrary
       return (DotProtoOption {..})
 
+-- | A named, braced element of a .proto file: a message, enum, service or
+-- oneof. Each has a comment, a name and options; the body depends on the kind
+-- of element.
+data Syntax a = Syntax
+  { definitionComment :: String
+  , definitionName    :: DotProtoIdentifier
+  , definitionOptions :: [DotProtoOption]
+  , definitionBody    :: a
+  }
+  deriving (Data, Eq, Generic, Ord, Show)
+
+-- | A message definition.
+type DotProtoMessage = Syntax [DotProtoMessagePart]
+
+-- | An enum definition.
+type DotProtoEnum = Syntax [DotProtoEnumPart]
+
+-- | A service definition.
+type DotProtoService = Syntax [RPCMethod]
+
+-- | A @oneof@ within a message.
+type DotProtoOneOf = Syntax [DotProtoField]
+
 -- | Top-level protocol definitions
 data DotProtoDefinition
-  = DotProtoMessage String DotProtoIdentifier [DotProtoMessagePart]
-  | DotProtoEnum    String DotProtoIdentifier [DotProtoEnumPart]
-  | DotProtoService String DotProtoIdentifier [DotProtoServicePart]
+  = DotProtoDefinitionMessage DotProtoMessage
+  | DotProtoDefinitionEnum    DotProtoEnum
+  | DotProtoDefinitionService DotProtoService
   deriving (Data, Eq, Generic, Ord, Show)
 
 instance Arbitrary DotProtoDefinition where
-  arbitrary = oneof [arbitraryMessage, arbitraryEnum]
-    where
-      arbitraryMessage = do
-        comment    <- pure mempty  -- until parser supports comments
-        identifier <- arbitrarySingleIdentifier
-        parts      <- smallListOf arbitrary
-        return (DotProtoMessage comment identifier parts)
+  arbitrary = oneof
+    -- No message options: the parser reads @option a.b = 1;@ inside a
+    -- message as a field of type @option@.
+    [ DotProtoDefinitionMessage <$> arbitrarySyntax (pure []) (smallListOf arbitrary)
+    , DotProtoDefinitionEnum <$> arbitrarySyntax (smallListOf arbitrary) (smallListOf arbitrary)
+    ]
 
-      arbitraryEnum = do
-        comment    <- pure mempty  -- until parser supports comments
-        identifier <- arbitrarySingleIdentifier
-        parts      <- smallListOf arbitrary
-        return (DotProtoEnum comment identifier parts)
+-- | Generate a 'Syntax' with an empty comment (until the parser supports
+-- comments) and a single-part name, given generators for its options and body.
+arbitrarySyntax :: Gen [DotProtoOption] -> Gen a -> Gen (Syntax a)
+arbitrarySyntax genOptions genBody = do
+  definitionComment <- pure mempty
+  definitionName    <- arbitrarySingleIdentifier
+  definitionOptions <- genOptions
+  definitionBody    <- genBody
+  return Syntax{..}
 
 -- | Tracks misc metadata about the AST
 data DotProtoMeta = DotProtoMeta
@@ -320,7 +326,7 @@ data Packing
   deriving (Bounded, Data, Enum, Eq, Generic, Ord, Show)
 
 instance Arbitrary Packing where
-  arbitrary = elements [PackedField, UnpackedField]
+  arbitrary = arbitraryBoundedEnum
 
 -- | This type is an almagamation of the modifiers used in types.
 --   It corresponds to a syntax role but not a semantic role, not all modifiers
@@ -345,24 +351,26 @@ instance Arbitrary DotProtoType where
 
 type DotProtoEnumValue = Int32
 
+-- | A named value in an enum definition.
+data DotProtoEnumMember = DotProtoEnumMember
+  { enumMemberName    :: DotProtoIdentifier
+  , enumMemberValue   :: DotProtoEnumValue
+  , enumMemberOptions :: [DotProtoOption]
+  }
+  deriving (Data, Eq, Generic, Ord, Show)
+
+-- | One item in the body of an enum definition.
 data DotProtoEnumPart
-  = DotProtoEnumField DotProtoIdentifier DotProtoEnumValue [DotProtoOption]
-  | DotProtoEnumOption DotProtoOption
+  = DotProtoEnumField DotProtoEnumMember
   | DotProtoEnumReserved   [DotProtoReservedField]
   deriving (Data, Eq, Generic, Ord, Show)
 
 instance Arbitrary DotProtoEnumPart where
-  arbitrary = oneof [arbitraryField, arbitraryOption]
-    where
-      arbitraryField = do
-        identifier <- arbitraryIdentifier
-        enumValue  <- arbitrary
-        opts       <- arbitrary
-        return (DotProtoEnumField identifier enumValue opts)
-
-      arbitraryOption = do
-        option <- arbitrary
-        return (DotProtoEnumOption option)
+  arbitrary = do
+    enumMemberName    <- arbitraryIdentifier
+    enumMemberValue   <- arbitrary
+    enumMemberOptions <- arbitrary
+    return (DotProtoEnumField DotProtoEnumMember{..})
 
 data Streaming
   = Streaming
@@ -374,15 +382,10 @@ instance Pretty Streaming where
   pPrint NonStreaming = PP.empty
 
 instance Arbitrary Streaming where
-  arbitrary = elements [Streaming, NonStreaming]
+  arbitrary = arbitraryBoundedEnum
 
-data DotProtoServicePart
-  = DotProtoServiceRPCMethod RPCMethod
-  | DotProtoServiceOption DotProtoOption
-  deriving (Data, Eq, Generic, Ord, Show)
-
-instance Pretty DotProtoServicePart where
-  pPrint (DotProtoServiceRPCMethod RPCMethod{..})
+instance Pretty RPCMethod where
+  pPrint RPCMethod{..}
     =   PP.text "rpc"
     <+> pPrint rpcMethodName
     <+> PP.parens (pPrint rpcMethodRequestStreaming <+> pPrint rpcMethodRequestType)
@@ -391,13 +394,6 @@ instance Pretty DotProtoServicePart where
     <+> case rpcMethodOptions of
           [] -> PP.text ";"
           _  -> PP.braces . PP.vcat $ serviceOption <$> rpcMethodOptions
-  pPrint (DotProtoServiceOption option) = serviceOption option
-
-instance Arbitrary DotProtoServicePart where
-  arbitrary = oneof
-    [ DotProtoServiceRPCMethod <$> arbitrary
-    , DotProtoServiceOption <$> arbitrary
-    ]
 
 data RPCMethod = RPCMethod
   { rpcMethodName :: DotProtoIdentifier
@@ -421,10 +417,9 @@ instance Arbitrary RPCMethod where
 
 data DotProtoMessagePart
   = DotProtoMessageField DotProtoField
-  | DotProtoMessageOneOf DotProtoIdentifier [DotProtoField]
+  | DotProtoMessageOneOf DotProtoOneOf
   | DotProtoMessageDefinition DotProtoDefinition
   | DotProtoMessageReserved   [DotProtoReservedField]
-  | DotProtoMessageOption DotProtoOption
   deriving (Data, Eq, Generic, Ord, Show)
 
 instance Arbitrary DotProtoMessagePart where
@@ -439,10 +434,8 @@ instance Arbitrary DotProtoMessagePart where
         field <- arbitrary
         return (DotProtoMessageField field)
 
-      arbitraryOneOf = do
-        name   <- arbitrarySingleIdentifier
-        fields <- smallListOf arbitrary
-        return (DotProtoMessageOneOf name fields)
+      arbitraryOneOf =
+        DotProtoMessageOneOf <$> arbitrarySyntax (pure []) (smallListOf arbitrary)
 
       arbitraryDefinition = do
         definition <- arbitrary
@@ -507,11 +500,8 @@ instance Arbitrary DotProtoReservedField where
 -- | QC Arbitrary instance for generating random protobuf
 
 _arbitraryService :: Gen DotProtoDefinition
-_arbitraryService = do
-  comment    <- pure mempty  -- until parser supports comments
-  identifier <- arbitrarySingleIdentifier
-  parts      <- smallListOf arbitrary
-  return (DotProtoService comment identifier parts)
+_arbitraryService =
+  DotProtoDefinitionService <$> arbitrarySyntax (smallListOf arbitrary) (smallListOf arbitrary)
 
 arbitraryIdentifierName :: Gen String
 arbitraryIdentifierName = do
@@ -520,19 +510,28 @@ arbitraryIdentifierName = do
   return (c:cs)
 
 arbitrarySingleIdentifier :: Gen DotProtoIdentifier
-arbitrarySingleIdentifier = fmap Single arbitraryIdentifierName
+arbitrarySingleIdentifier =
+  DotProtoIdentifier . (NE.:| []) . ProtoName <$> arbitraryIdentifierName
 
 arbitraryPathIdentifier :: Gen DotProtoIdentifier
 arbitraryPathIdentifier = do
   name  <- arbitraryIdentifierName
   names <- smallListOf1 arbitraryIdentifierName
-  pure . Dots . Path $ name NE.:| names
+  pure (DotProtoIdentifier (ProtoName <$> (name NE.:| names)))
 
+-- | An option name with at least one parenthesized part, at any position.
 arbitraryNestedIdentifier :: Gen DotProtoIdentifier
 arbitraryNestedIdentifier = do
-  identifier0 <- arbitraryIdentifier
-  identifier1 <- arbitrarySingleIdentifier
-  return (Qualified identifier0 identifier1)
+  before <- smallListOf arbitraryProtoName
+  path   <- arbitraryProtoPath
+  after  <- smallListOf arbitraryProtoName
+  pure (DotProtoIdentifier (foldr NE.cons (path NE.:| after) before))
+  where
+    arbitraryProtoName = oneof [ProtoName <$> arbitraryIdentifierName, arbitraryProtoPath]
+    arbitraryProtoPath = do
+      name  <- arbitraryIdentifierName
+      names <- smallListOf arbitraryIdentifierName
+      pure (ProtoPath (Path (name NE.:| names)))
 
 -- these two kinds of identifiers are usually interchangeable, the others are not
 arbitraryIdentifier :: Gen DotProtoIdentifier

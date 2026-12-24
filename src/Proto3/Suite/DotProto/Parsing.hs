@@ -32,19 +32,15 @@ module Proto3.Suite.DotProto.Parsing
   , pEmptyStmt
   ) where
 
-import Prelude hiding (fail)
 import Control.Applicative hiding (empty)
-import Control.Monad hiding (fail)
-#if MIN_VERSION_base(4,13,0)
-import Control.Monad (fail)
-#endif
+import Control.Monad
 #if !MIN_VERSION_base(4,13,0)
 import Control.Monad.Fail
 #endif
 import qualified Data.Char as Char
+import Data.Either (partitionEithers)
 import Data.Maybe (catMaybes)
 import Data.List.NonEmpty (NonEmpty ((:|)))
-import qualified Data.List.NonEmpty as NE
 import Data.Functor
 import qualified Data.Text as T
 import Proto3.Suite.DotProto.AST
@@ -111,13 +107,10 @@ identifierName = do h <- letter
 
 -- Parses a full identifier, without consuming trailing space.
 _identifier :: ProtoParser DotProtoIdentifier
-_identifier = identifierName `sepBy1` string "." >>= \case
-                []  -> fail "impossible"
-                [i] -> pure (Single i)
-                (i:is) -> pure (Dots (Path (i NE.:| is)))
+_identifier = DotProtoIdentifier . fmap ProtoName <$> sepByNonEmpty identifierName (string ".")
 
 singleIdentifier :: ProtoParser DotProtoIdentifier
-singleIdentifier = Single <$> token identifierName
+singleIdentifier = (\name -> DotProtoIdentifier (ProtoName name :| [])) <$> token identifierName
 
 -- Parses a full identifier, consuming trailing space.
 identifier :: ProtoParser DotProtoIdentifier
@@ -306,10 +299,17 @@ package = do symbol "package"
 definition :: ProtoParser DotProtoDefinition
 definition =
   choice
-    [ try message
-    , try pEnumDefn
-    , service
+    [ try (DotProtoDefinitionMessage <$> message)
+    , try (DotProtoDefinitionEnum <$> pEnumDefn)
+    , DotProtoDefinitionService <$> service
     ]
+
+-- | Parse the body of a definition in braces: options and other items, in
+-- any order, with empty statements skipped.
+pDefinitionBody ::
+  ProtoParser (Maybe (Either DotProtoOption a)) ->
+  ProtoParser ([DotProtoOption], [a])
+pDefinitionBody part = braces (partitionEithers . catMaybes <$> many part)
 
 --------------------------------------------------------------------------------
 -- options
@@ -346,30 +346,20 @@ pFieldOptionStmt = token $ do
   val <- value
   pure (DotProtoOption idt val)
 
--- | Parses a (qualified) identifier for a protobuf option.
+-- | Parses the name of a protobuf option: dot-separated parts, each of which
+-- is either a plain name or a parenthesized extension name, such as
+-- @a.(b.c).d@.
 --
 -- @since 0.5.2
 pOptionId :: ProtoParser DotProtoIdentifier
-pOptionId =
-  choice
-    [ try pOptionQName
-    , try (parens pOptionName)
-    , pOptionName
-    ]
+pOptionId = token $ DotProtoIdentifier <$> sepByNonEmpty pOptionNamePart (char '.')
   where
-    pOptionName :: ProtoParser DotProtoIdentifier
-    pOptionName = token $ do
-      nm <- identifierName
-      nms <- many (char '.' *> identifierName)
-      if null nms
-        then pure (Single nm)
-        else pure (Dots (Path (nm :| nms)))
+    pOptionNamePart :: ProtoParser ProtoName
+    pOptionNamePart =
+      (ProtoPath . Path <$> parens (token pFullName)) <|> (ProtoName <$> identifierName)
 
-    pOptionQName :: ProtoParser DotProtoIdentifier
-    pOptionQName = token $ do
-      idt <- parens pOptionName
-      nms <- char '.' *> pOptionName
-      pure (Qualified idt nms)
+    pFullName :: ProtoParser (NonEmpty String)
+    pFullName = (:|) <$> identifierName <*> many (char '.' *> identifierName)
 
 -- | Parses a single keyword token "option".
 --
@@ -383,10 +373,10 @@ pOptionKw = do
 --------------------------------------------------------------------------------
 -- service statements
 
-servicePart :: ProtoParser (Maybe DotProtoServicePart)
+servicePart :: ProtoParser (Maybe (Either DotProtoOption RPCMethod))
 servicePart =
-  try (fmap (Just . DotProtoServiceRPCMethod) rpc)
-    <|> try (fmap (Just . DotProtoServiceOption) pOptionStmt)
+  try (fmap (Just . Right) rpc)
+    <|> try (fmap (Just . Left) pOptionStmt)
     <|> Nothing <$ pEmptyStmt
 
 rpcOptions :: ProtoParser [DotProtoOption]
@@ -407,41 +397,37 @@ rpc = do symbol "rpc"
          rpcMethodOptions <- rpcOptions <|> (semi $> [])
          return RPCMethod{..}
 
-service :: ProtoParser DotProtoDefinition
+service :: ProtoParser DotProtoService
 service = do
   symbol "service"
   name <- singleIdentifier
-  statements <- braces do
-    results <- many servicePart
-    pure (catMaybes results)
-  return $ DotProtoService mempty name statements
+  (options, methods) <- pDefinitionBody servicePart
+  return $ Syntax mempty name options methods
 
 --------------------------------------------------------------------------------
 -- message definitions
 
-message :: ProtoParser DotProtoDefinition
+message :: ProtoParser DotProtoMessage
 message = do
   symbol "message"
   name <- singleIdentifier
-  body <- braces do
-    results <- many messagePart
-    pure (catMaybes results)
-  pure (DotProtoMessage mempty name body)
+  (options, body) <- pDefinitionBody messagePart
+  pure (Syntax mempty name options body)
 
-messageOneOf :: ProtoParser DotProtoMessagePart
+messageOneOf :: ProtoParser DotProtoOneOf
 messageOneOf = do symbol "oneof"
                   name <- singleIdentifier
                   body <- braces (many oneofField)
-                  return $ DotProtoMessageOneOf name body
+                  return $ Syntax mempty name [] body
 
-messagePart :: ProtoParser (Maybe DotProtoMessagePart)
+messagePart :: ProtoParser (Maybe (Either DotProtoOption DotProtoMessagePart))
 messagePart =
-  try (Just . DotProtoMessageDefinition <$> pEnumDefn)
-    <|> try (Just . DotProtoMessageReserved   <$> pReserved)
-    <|> try (Just . DotProtoMessageDefinition <$> message)
-    <|> try (fmap Just messageOneOf)
-    <|> try (Just . DotProtoMessageField      <$> messageField)
-    <|> try (Just . DotProtoMessageOption     <$> pOptionStmt)
+  try (Just . Right . DotProtoMessageDefinition . DotProtoDefinitionEnum <$> pEnumDefn)
+    <|> try (Just . Right . DotProtoMessageReserved   <$> pReserved)
+    <|> try (Just . Right . DotProtoMessageDefinition . DotProtoDefinitionMessage <$> message)
+    <|> try (Just . Right . DotProtoMessageOneOf      <$> messageOneOf)
+    <|> try (Just . Right . DotProtoMessageField      <$> messageField)
+    <|> try (Just . Left                              <$> pOptionStmt)
     <|> (Nothing <$ pEmptyStmt)
 
 messageType :: ProtoParser DotProtoType
@@ -481,24 +467,22 @@ enumField = do fname <- identifier
                fpos <- fromInteger <$> integer
                opts <- pFieldOptions
                semi
-               return $ DotProtoEnumField fname fpos opts
+               return $ DotProtoEnumField (DotProtoEnumMember fname fpos opts)
 
 
-enumStatement :: ProtoParser (Maybe DotProtoEnumPart)
+enumStatement :: ProtoParser (Maybe (Either DotProtoOption DotProtoEnumPart))
 enumStatement =
-  try (fmap (Just . DotProtoEnumReserved) pReserved)
-    <|> try (fmap (Just . DotProtoEnumOption) pOptionStmt)
-    <|> try (fmap Just enumField)
+  try (fmap (Just . Right . DotProtoEnumReserved) pReserved)
+    <|> try (fmap (Just . Left) pOptionStmt)
+    <|> try (fmap (Just . Right) enumField)
     <|> (Nothing <$ pEmptyStmt)
 
-pEnumDefn :: ProtoParser DotProtoDefinition
+pEnumDefn :: ProtoParser DotProtoEnum
 pEnumDefn = do
   symbol "enum"
   ename <- singleIdentifier
-  ebody <- braces do
-    results <- many enumStatement
-    pure (catMaybes results)
-  pure (DotProtoEnum mempty ename ebody)
+  (options, ebody) <- pDefinitionBody enumStatement
+  pure (Syntax mempty ename options ebody)
 
 --------------------------------------------------------------------------------
 -- field reservations
@@ -531,9 +515,7 @@ pExtendStmt :: ProtoParser (DotProtoIdentifier, [DotProtoMessagePart])
 pExtendStmt = do
   pExtendKw
   idt <- identifier
-  fxs <- braces do
-    results <- many messagePart
-    pure (catMaybes results)
+  (_, fxs) <- pDefinitionBody messagePart
   pure (idt, fxs)
 
 -- | Parses a single keyword token "extend".

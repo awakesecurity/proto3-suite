@@ -422,8 +422,8 @@ type TypeContext = M.Map DotProtoIdentifier DotProtoTypeInfo
 data DotProtoTypeInfo = DotProtoTypeInfo
   { dotProtoTypeInfoPackage    :: DotProtoPackageSpec
      -- ^ The package this type is defined in
-  , dotProtoTypeInfoParent     :: DotProtoIdentifier
-    -- ^ The message this type is nested under, or 'Anonymous' if it's top-level
+  , dotProtoTypeInfoParent     :: Maybe DotProtoIdentifier
+    -- ^ The message this type is nested under, or 'Nothing' if it's top-level
   , dotProtoTypeChildContext   :: TypeContext
     -- ^ The context that should be used for declarations within the
     --   scope of this type
@@ -433,7 +433,7 @@ data DotProtoTypeInfo = DotProtoTypeInfo
     -- ^ The include-relative module path used when importing this module
   } deriving Show
 
-tiParent :: Lens' DotProtoTypeInfo DotProtoIdentifier
+tiParent :: Lens' DotProtoTypeInfo (Maybe DotProtoIdentifier)
 tiParent = lens dotProtoTypeInfoParent (\d p -> d{ dotProtoTypeInfoParent = p })
 
 -- | Whether a definition is an enumeration or a message
@@ -449,8 +449,9 @@ dotProtoTypeContext DotProto{..} =
 
 definitionTypeContext :: MonadError CompileError m
                       => Path -> DotProtoDefinition -> m TypeContext
-definitionTypeContext modulePath (DotProtoMessage _ msgIdent parts) = do
-  let updateParent = tiParent (concatDotProtoIdentifier msgIdent)
+definitionTypeContext modulePath (DotProtoDefinitionMessage Syntax{definitionName = msgIdent, definitionBody = parts}) = do
+  let updateParent =
+        tiParent (fmap Just . maybe (pure msgIdent) (concatDotProtoIdentifier msgIdent))
 
   childTyContext <- foldMapOfM (traverse . _DotProtoMessageDefinition)
                                (definitionTypeContext modulePath >=> traverse updateParent)
@@ -459,7 +460,7 @@ definitionTypeContext modulePath (DotProtoMessage _ msgIdent parts) = do
   qualifiedChildTyContext <- mapKeysM (concatDotProtoIdentifier msgIdent) childTyContext
 
   let tyInfo = DotProtoTypeInfo { dotProtoTypeInfoPackage = DotProtoNoPackage
-                                , dotProtoTypeInfoParent =  Anonymous
+                                , dotProtoTypeInfoParent =  Nothing
                                 , dotProtoTypeChildContext = childTyContext
                                 , dotProtoTypeInfoKind = DotProtoKindMessage
                                 , dotProtoTypeInfoModulePath = modulePath
@@ -467,9 +468,9 @@ definitionTypeContext modulePath (DotProtoMessage _ msgIdent parts) = do
 
   pure $ M.singleton msgIdent tyInfo <> qualifiedChildTyContext
 
-definitionTypeContext modulePath (DotProtoEnum _ enumIdent _) = do
+definitionTypeContext modulePath (DotProtoDefinitionEnum Syntax{definitionName = enumIdent}) = do
   let tyInfo = DotProtoTypeInfo { dotProtoTypeInfoPackage = DotProtoNoPackage
-                                , dotProtoTypeInfoParent =  Anonymous
+                                , dotProtoTypeInfoParent =  Nothing
                                 , dotProtoTypeChildContext = mempty
                                 , dotProtoTypeInfoKind = DotProtoKindEnum
                                 , dotProtoTypeInfoModulePath = modulePath
@@ -484,7 +485,7 @@ isMessage ctxt n = Just DotProtoKindMessage == (dotProtoTypeInfoKind <$> M.looku
 
 boolOption :: String -> [DotProtoOption] -> Maybe Bool
 boolOption desired opts =
-    case find (\(DotProtoOption name _) -> name == Single desired) opts of
+    case find (\(DotProtoOption name _) -> name == DotProtoIdentifier (ProtoName desired NE.:| [])) opts of
         Just (DotProtoOption _ (BoolLit x)) -> Just x
         _ -> Nothing
 
@@ -530,15 +531,19 @@ concatDotProtoIdentifier ::
   DotProtoIdentifier ->
   DotProtoIdentifier ->
   m DotProtoIdentifier
-concatDotProtoIdentifier i1 i2 = case (i1, i2) of
-  (Qualified{}  ,  _           ) -> internalError "concatDotProtoIdentifier: Qualified"
-  (_            , Qualified{}  ) -> internalError "concatDotProtoIdentifier Qualified"
-  (Anonymous    , Anonymous    ) -> pure Anonymous
-  (Anonymous    , b            ) -> pure b
-  (a            , Anonymous    ) -> pure a
-  (Single a     , b            ) -> concatDotProtoIdentifier (Dots (Path (pure a))) b
-  (a            , Single b     ) -> concatDotProtoIdentifier a (Dots (Path (pure b)))
-  (Dots (Path a), Dots (Path b)) -> pure (Dots (Path (a <> b)))
+concatDotProtoIdentifier i1 i2 = case (plainPath i1, plainPath i2) of
+  (Just a, Just b) -> pure (DotProtoIdentifier (ProtoName <$> (a <> b)))
+  _                -> internalError "concatDotProtoIdentifier: parenthesized name"
+
+-- | @'appendParent' parent ident@ qualifies @ident@ by the optional enclosing
+-- @parent@ identifier, leaving @ident@ unchanged when there is no parent.
+appendParent ::
+  MonadError CompileError m =>
+  Maybe DotProtoIdentifier ->
+  DotProtoIdentifier ->
+  m DotProtoIdentifier
+appendParent Nothing  i = pure i
+appendParent (Just p) i = concatDotProtoIdentifier p i
 
 -- | @'toPascalCase' xs'@ sends a snake-case string @xs@ to a pascal-cased string. Trailing underscores are not dropped
 -- from the input string and exactly double underscores are replaced by a single underscore.
@@ -671,48 +676,47 @@ prefixedFieldName msgName fieldName = do
   return (fieldLikeName msgName ++ field)
 
 dpIdentUnqualName :: MonadError CompileError m => DotProtoIdentifier -> m String
-dpIdentUnqualName (Single name)       = pure name
-dpIdentUnqualName (Dots (Path names)) = pure (NE.last names)
-dpIdentUnqualName (Qualified _ next)  = dpIdentUnqualName next
-dpIdentUnqualName Anonymous           = internalError "dpIdentUnqualName: Anonymous"
+dpIdentUnqualName ident = pure $ case NE.last (getDotProtoIdentifier ident) of
+  ProtoName name  -> name
+  ProtoPath (Path names) -> NE.last names
 
 dpIdentQualName :: MonadError CompileError m => DotProtoIdentifier -> m String
-dpIdentQualName (Single name)       = pure name
-dpIdentQualName (Dots (Path names)) = pure (intercalate "." (NE.toList names))
-dpIdentQualName (Qualified _ _)     = internalError "dpIdentQualName: Qualified"
-dpIdentQualName Anonymous           = internalError "dpIdentQualName: Anonymous"
+dpIdentQualName ident = case plainPath ident of
+  Just names -> pure (intercalate "." (NE.toList names))
+  Nothing    -> internalError "dpIdentQualName: parenthesized name"
 
--- | Given a 'DotProtoIdentifier' for the parent type and the unqualified name
--- of this type, generate the corresponding Haskell name
-nestedTypeName :: MonadError CompileError m => DotProtoIdentifier -> String -> m String
-nestedTypeName Anonymous             nm = typeLikeName nm
-nestedTypeName (Single parent)       nm = intercalate "_" <$> traverse typeLikeName [parent, nm]
-nestedTypeName (Dots (Path parents)) nm = intercalate "_" . (<> [nm]) <$> traverse typeLikeName (NE.toList parents)
-nestedTypeName (Qualified {})        _  = internalError "nestedTypeName: Qualified"
+-- | Given a 'DotProtoIdentifier' for the parent type ('Nothing' if top-level)
+-- and the unqualified name of this type, generate the corresponding Haskell name
+nestedTypeName :: MonadError CompileError m => Maybe DotProtoIdentifier -> String -> m String
+nestedTypeName Nothing       nm = typeLikeName nm
+nestedTypeName (Just parent) nm = case plainPath parent of
+  Just (p NE.:| []) -> intercalate "_" <$> traverse typeLikeName [p, nm]
+  Just parents      -> intercalate "_" . (<> [nm]) <$> traverse typeLikeName (NE.toList parents)
+  Nothing           -> internalError "nestedTypeName: parenthesized name"
 
-qualifiedMessageName :: MonadError CompileError m => DotProtoIdentifier -> DotProtoIdentifier -> m String
+qualifiedMessageName :: MonadError CompileError m => Maybe DotProtoIdentifier -> DotProtoIdentifier -> m String
 qualifiedMessageName parentIdent msgIdent = nestedTypeName parentIdent =<< dpIdentUnqualName msgIdent
 
 qualifiedMessageTypeName :: MonadError CompileError m =>
                             TypeContext ->
-                            DotProtoIdentifier ->
+                            Maybe DotProtoIdentifier ->
                             DotProtoIdentifier ->
                             m String
 qualifiedMessageTypeName ctxt parentIdent msgIdent = do
   xs <- parents parentIdent []
   case xs of
-    [] -> nestedTypeName parentIdent =<< dpIdentUnqualName msgIdent
-    x : xs' -> nestedTypeName (Dots . Path $ x NE.:| xs') =<< dpIdentUnqualName msgIdent
+    [] -> nestedTypeName Nothing =<< dpIdentUnqualName msgIdent
+    x : xs' -> nestedTypeName (Just (DotProtoIdentifier (ProtoName <$> (x NE.:| xs')))) =<< dpIdentUnqualName msgIdent
   where
-    parents par@(Single x) xs =
+    parents (Just par@(DotProtoIdentifier (ProtoName x NE.:| []))) xs =
       case M.lookup par ctxt of
         Just (DotProtoTypeInfo { dotProtoTypeInfoParent = parentIdent' }) ->
           parents parentIdent' $ x : xs
         Nothing ->
           pure $ x : xs
-    parents Anonymous xs =
+    parents Nothing xs =
       pure xs
-    parents par _ =
+    parents (Just par) _ =
       internalError $ "qualifiedMessageTypeName: wrong parent " <> show par
 
 --------------------------------------------------------------------------------
@@ -760,10 +764,10 @@ getQualifiedFields msgName msgParts = flip foldMapM msgParts $ \case
                                                             dotProtoFieldOptions
                                   }
 
-  DotProtoMessageOneOf _ [] ->
+  DotProtoMessageOneOf Syntax{definitionBody = []} ->
     throwError (InternalError "getQualifiedFields: encountered oneof with no oneof fields")
 
-  DotProtoMessageOneOf oneofIdent fields -> do
+  DotProtoMessageOneOf Syntax{definitionName = oneofIdent, definitionBody = fields} -> do
     ident <- dpIdentUnqualName oneofIdent
     oneofName <- prefixedFieldName msgName ident
     oneofTypeName <- prefixedConName msgName ident
